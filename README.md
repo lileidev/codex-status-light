@@ -90,6 +90,22 @@ Approvals that Codex resolves itself — auto-review (`approvals_reviewer =
 reads the session's recorded thread settings and keeps the light blue for those
 instead of flashing yellow.
 
+### OpenCode
+
+```sh
+python3 scripts/install_opencode.py
+```
+
+Copies `hooks/opencode_plugin.js` to
+`~/.config/opencode/plugins/status-light.js`. The plugin targets OpenCode 2.x's
+`{ id, setup }` definition and also keeps the `server()` entrypoint for OpenCode
+1.18.29+. It subscribes to the server event stream (`permission.asked`,
+`form.created`, `session.execution.*`, `session.idle`, ...) and drives the shared
+CLI; no LLM tool call is involved. OpenCode watches the plugin directory and
+reloads it automatically. If your installed plugin is the old function-style
+export, OpenCode reports `Plugin must export a default definition with an id and
+an effect or setup function`; re-running the installer upgrades it in place.
+
 ### DeepSeek Harness (DSH)
 
 DSH has no command hook like Codex/Claude, so instead this project watches DSH's

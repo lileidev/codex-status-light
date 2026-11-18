@@ -7,8 +7,9 @@
  * OpenCode session lands in ~/.agents-status-light/sessions and shows up in the
  * single AgentsLight window alongside Claude and Codex.
  *
- * Installed to ~/.config/opencode/plugins/status-light.js (OpenCode loads any
- * plugin in that directory). Does not rely on the LLM choosing to call a tool.
+ * OpenCode 2.x loads a plugin definition ({ id, setup }) and exposes events as
+ * { type, data }. Older 1.18.29+ releases use the `server()` hook object below.
+ * Installed to ~/.config/opencode/plugins/status-light.js.
  */
 
 import { spawn } from "node:child_process";
@@ -16,17 +17,23 @@ import { access, constants, stat, writeFile } from "node:fs/promises";
 import { homedir } from "node:os";
 import { join } from "node:path";
 
-const CLI = join(homedir(), ".agents-status-light", "bin", "agents-light");
+const CLI =
+  process.env.AGENTS_STATUS_LIGHT_CLI ||
+  join(homedir(), ".agents-status-light", "bin", "agents-light");
 const APP_PATH = join(homedir(), "Applications", "AgentsLight.app");
 const LAUNCH_LOCK = join(homedir(), ".agents-status-light", ".opencode-launch-lock");
 const LAUNCH_COOLDOWN_MS = 10_000;
 const APP_RUNNING_CACHE_TTL_MS = 5_000;
+const NO_LAUNCH = process.env.AGENTS_STATUS_LIGHT_NO_LAUNCH === "1";
 
 // Each OpenCode process gets its own stable session id so multiple concurrent
 // instances do not overwrite each other's status light. Using process.pid keeps
-// the id stable even if the plugin module is loaded more than once within the
-// same OpenCode process.
+// the id stable even if the plugin module is loaded more than once.
 const SESSION_ID = process.env.OPENCODE_SESSION_ID || process.pid.toString();
+
+const RUNNING = "OpenCode is working";
+const DONE = "OpenCode turn completed";
+const DEBOUNCE_MS = 150;
 
 let currentState = null;
 let currentStreaming = false;
@@ -37,8 +44,6 @@ let awaitingUserInput = false;
 // coalesces into a single subprocess spawn instead of one per event.
 let pendingCall = null;
 let debounceTimer = null;
-const DEBOUNCE_MS = 150;
-
 let appRunningCache = null;
 
 async function isAppRunning() {
@@ -60,6 +65,7 @@ async function isAppRunning() {
 }
 
 async function ensureAppRunning() {
+  if (NO_LAUNCH) return;
   if (await isAppRunning()) return;
 
   try {
@@ -135,106 +141,213 @@ async function setState(state, message, isStreaming = false) {
   callCli(state, message, isStreaming);
 }
 
-function toolName(event) {
-  const props = event?.properties || {};
-  return props.tool || props.tool_name || props.name || event?.tool || event?.tool_name || "";
+async function handleToolStart() {
+  const now = Date.now();
+  if (currentState === "waiting") {
+    // User just replied; resume running.
+    await setState("running", RUNNING);
+  } else if (currentStreaming || now - lastToolTime > 2000) {
+    await setState("running", RUNNING);
+  }
+  lastToolTime = now;
 }
 
-function truncateHeader(header, max = 40) {
-  if (!header) return "Question";
-  const text = header.trim().split(/\r?\n/)[0];
-  if (!text) return "Question";
-  return text.length > max ? text.slice(0, max - 3) + "..." : text;
+// OpenCode 2 puts event payloads in `data`; 1.x used `properties`.
+function eventData(event) {
+  if (event && typeof event.data === "object" && event.data !== null) {
+    return event.data;
+  }
+  return event?.properties || {};
 }
 
-export const StatusLightPlugin = async () => {
-  return {
-    event: async ({ event }) => {
-      const type = event?.type;
-      if (!type) return;
+function shorten(value, max = 44) {
+  const line = String(value ?? "").trim().split(/\r?\n/)[0];
+  if (!line) return "";
+  return line.length > max ? line.slice(0, max - 3) + "..." : line;
+}
 
-      switch (type) {
-        case "session.created":
-          // New session means work is starting. Make sure the menu-bar app is running.
-          await ensureAppRunning();
-          await setState("running", "OpenCode is working");
-          break;
+function approvalMessage(data) {
+  const action = shorten(data?.action || data?.tool || data?.name, 24);
+  return action ? `Approval needed: ${action}` : "Approval needed";
+}
 
-        case "session.status": {
-          // A status update may indicate idle or ongoing work.
-          const props = event?.properties;
-          if (props?.status?.type === "idle") {
-            await setState("done", "OpenCode turn completed");
-          } else {
-            await setState("running", "OpenCode is working");
-          }
-          break;
-        }
+function errorMessage(data, fallback) {
+  return shorten(data?.error?.message || data?.message, 44) || fallback;
+}
 
-        case "message.part.updated":
-          // Model is actively streaming output → blink blue.
-          await setState("running", "OpenCode is working", true);
-          break;
+/**
+ * Map one OpenCode event to a status-light transition.
+ *
+ * Kept pure so the V2 event shapes can be tested without spawning the CLI.
+ */
+export function eventStatus(event) {
+  const type = event?.type;
+  const data = eventData(event);
 
-        case "tool.execute.before": {
-          // Throttle: avoid resetting running on every single tool call.
-          const now = Date.now();
-          if (currentState === "waiting") {
-            // User just replied; resume running.
-            await setState("running", "OpenCode is working");
-          } else if (currentStreaming || now - lastToolTime > 2000) {
-            await setState("running", "OpenCode is working");
-          }
-          lastToolTime = now;
-          break;
-        }
+  switch (type) {
+    case "session.created":
+      return { state: "running", message: RUNNING, ensureApp: true };
 
-        case "permission.asked": {
-          awaitingUserInput = true;
-          const tool = toolName(event);
-          await setState("waiting", tool ? `Approval needed: ${tool}` : "Approval needed");
-          break;
-        }
-
-        case "permission.replied":
-          awaitingUserInput = false;
-          await setState("running", "OpenCode is working");
-          break;
-
-        case "session.error": {
-          const tool = toolName(event);
-          await setState("error", tool ? `Tool failed: ${tool}` : "Tool failed");
-          break;
-        }
-
-        case "session.idle":
-          // Idle means OpenCode is ready and waiting for the next user prompt.
-          await setState("done", "OpenCode turn completed");
-          break;
-
-        default:
-          if (
-            type === "question.v2.asked" ||
-            type === "question.asked"
-          ) {
-            const props = event?.properties;
-            const questions = props?.questions;
-            const header = questions?.[0]?.header || "Question";
-            awaitingUserInput = true;
-            await setState("waiting", `Question: ${truncateHeader(header)}`);
-          } else if (
-            type === "question.v2.replied" ||
-            type === "question.replied" ||
-            type === "question.v2.rejected" ||
-            type === "question.rejected"
-          ) {
-            awaitingUserInput = false;
-            await setState("running", "OpenCode is working");
-          }
-          break;
+    case "session.status": {
+      const status = data?.status?.type;
+      if (status === "idle") {
+        return { state: "done", message: DONE, finish: true };
       }
-    },
-  };
+      if (status === "retry") {
+        return { state: "running", message: "Retrying..." };
+      }
+      return { state: "running", message: RUNNING };
+    }
+
+    case "session.execution.started":
+      return { state: "running", message: RUNNING };
+
+    case "session.execution.succeeded":
+      return { state: "done", message: DONE, finish: true };
+
+    case "session.execution.failed":
+      return { state: "error", message: errorMessage(data, "OpenCode error"), finish: true };
+
+    case "session.execution.interrupted":
+      return { state: "done", message: "OpenCode interrupted", finish: true };
+
+    case "session.step.streamed":
+    case "session.text.delta":
+    case "session.reasoning.delta":
+      // Model is actively streaming output → blink blue.
+      return { state: "running", message: RUNNING, streaming: true };
+
+    // OpenCode 1.x streaming event, kept for the V1 server entrypoint.
+    case "message.part.updated":
+      return { state: "running", message: RUNNING, streaming: true };
+
+    case "session.tool.called":
+      return { toolStart: true };
+
+    case "session.tool.success":
+      return { state: "running", message: RUNNING };
+
+    case "session.tool.failed":
+      return { state: "error", message: errorMessage(data, "Tool failed"), finish: true };
+
+    case "session.retry.scheduled":
+      return { state: "running", message: "Retrying..." };
+
+    case "session.compaction.started":
+      return { state: "running", message: "Compacting context" };
+
+    case "session.compaction.ended":
+      return { state: "running", message: RUNNING };
+
+    case "session.compaction.failed":
+      return { state: "error", message: errorMessage(data, "Compaction failed"), finish: true };
+
+    case "session.shell.started":
+      return { state: "running", message: "OpenCode shell" };
+
+    case "session.shell.ended":
+      return { state: "running", message: RUNNING };
+
+    case "permission.asked":
+      return { state: "waiting", message: approvalMessage(data), awaiting: true };
+
+    case "permission.replied":
+      return { state: "running", message: RUNNING, awaiting: false };
+
+    case "form.created": {
+      const title = shorten(data?.form?.title, 32);
+      return {
+        state: "waiting",
+        message: title ? `Question: ${title}` : "Question",
+        awaiting: true,
+      };
+    }
+
+    case "form.replied":
+    case "form.cancelled":
+      return { state: "running", message: RUNNING, awaiting: false };
+
+    // OpenCode 1.x error and question events, kept for the V1 entrypoint.
+    case "session.error": {
+      const tool = shorten(data?.tool || data?.name, 24);
+      return {
+        state: "error",
+        message: tool ? `Tool failed: ${tool}` : "Tool failed",
+        finish: true,
+      };
+    }
+
+    case "question.asked":
+    case "question.v2.asked": {
+      const header = shorten(data?.questions?.[0]?.header || data?.header, 32);
+      return {
+        state: "waiting",
+        message: header ? `Question: ${header}` : "Question",
+        awaiting: true,
+      };
+    }
+
+    case "question.replied":
+    case "question.rejected":
+    case "question.v2.replied":
+    case "question.v2.rejected":
+      return { state: "running", message: RUNNING, awaiting: false };
+
+    case "session.idle":
+      // Idle means OpenCode is ready and waiting for the next user prompt.
+      return { state: "done", message: DONE, finish: true };
+
+    default:
+      return null;
+  }
+}
+
+async function handleEvent(event) {
+  const status = eventStatus(event);
+  if (!status) return;
+
+  if (status.ensureApp) await ensureAppRunning();
+  if (status.toolStart) {
+    await handleToolStart();
+    return;
+  }
+  if (status.awaiting !== undefined) awaitingUserInput = status.awaiting;
+  if (status.finish) awaitingUserInput = false;
+  await setState(status.state, status.message, status.streaming === true);
+}
+
+export const StatusLightPlugin = {
+  id: "agentslight.status-light",
+
+  // OpenCode 2.x: register an event subscription and return a cleanup function.
+  setup(ctx) {
+    void ensureAppRunning();
+
+    const controller = new AbortController();
+    void (async () => {
+      try {
+        for await (const event of ctx.event.subscribe({ signal: controller.signal })) {
+          await handleEvent(event);
+        }
+      } catch {
+        // The subscription ends when the plugin unloads.
+      }
+    })();
+
+    return () => controller.abort();
+  },
+
+  // OpenCode 1.18.29+: the V1 server entrypoint. V2 ignores it.
+  async server() {
+    return {
+      event: async ({ event }) => {
+        await handleEvent(event);
+      },
+      "tool.execute.before": async () => {
+        await handleToolStart();
+      },
+    };
+  },
 };
 
 export default StatusLightPlugin;
