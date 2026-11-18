@@ -8,9 +8,11 @@ artifacts:
 
   - OpenCode: the old plugin, ~/.opencode/status-light (bin+sessions), the
     OpenCode Status Light.app bundle, its skill symlink, and its log dir.
-  - Codex: the legacy ~/.codex/status-light dir and the codex skill symlink
-    (the active Codex hook handled by AgentsLight lives under ~/.codex/hooks.json
-    pointing into ~/.agents-status-light and is left untouched).
+  - Codex: the legacy codex skill symlink. The active Codex hook handled by
+    AgentsLight lives under ~/.codex/hooks.json pointing into
+    ~/.agents-status-light and is left untouched; its state directory
+    ~/.codex/status-light (hook.log, watch jobs, settings cache) is also left
+    intact.
 
 Run with --dry-run to preview what would be deleted.
 """
@@ -80,9 +82,9 @@ def main() -> int:
     # --- 3. Legacy Codex standalone artifacts ---------------------------
     # The live Codex integration (handled by AgentsLight) writes through
     # ~/.codex/hooks.json -> ~/.agents-status-light/hooks/codex_status_hook.py.
-    # The old independent ~/.codex/status-light bundle is now redundant.
+    # Its state directory ~/.codex/status-light belongs to that running hook, so
+    # never remove it here.
     codex_artifacts = [
-        home / ".codex" / "status-light",
         home / ".agents" / "skills" / "codex-status-light",       # legacy symlink
     ]
     print("-- Legacy Codex standalone artifacts --")
