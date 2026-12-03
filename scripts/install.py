@@ -12,10 +12,12 @@ from __future__ import annotations
 import argparse
 import datetime as dt
 import json
+import os
 import pathlib
 import plistlib
 import shutil
 import subprocess
+import sys
 
 HOOK_EVENTS = ("SessionStart", "UserPromptSubmit", "PermissionRequest", "PreToolUse", "PostToolUse", "Stop", "SessionEnd")
 
@@ -90,18 +92,33 @@ def main() -> int:
 
     remove_legacy_launch_agent()
 
-    # Shared CLI.
-    bin_dir = install / "bin"
-    if bin_dir.exists():
-        shutil.rmtree(bin_dir)
-    bin_dir.mkdir(parents=True)
-    shutil.copy2(root / "bin" / "agents-light", bin_dir / "agents-light")
-    (bin_dir / "agents-light").chmod(0o755)
-
     # Codex hook (shared root's hooks dir, distinct filename from Claude's).
+    # Install the hook before the CLI so a running `agents-light` cannot leave
+    # the hook stale if the CLI update is blocked.
     hooks_dir = install / "hooks"
     hooks_dir.mkdir(parents=True, exist_ok=True)
     shutil.copy2(root / "hooks" / "codex_status_hook.py", hooks_dir / "codex_status_hook.py")
+
+    # Shared CLI. Do not rmtree bin/: a running agents-light may refuse to be
+    # unlinked. Skip when unchanged; otherwise replace atomically and warn if
+    # macOS blocks the running script.
+    bin_dir = install / "bin"
+    bin_dir.mkdir(parents=True, exist_ok=True)
+    source_bin = root / "bin" / "agents-light"
+    target_bin = bin_dir / "agents-light"
+    try:
+        unchanged = target_bin.exists() and source_bin.read_bytes() == target_bin.read_bytes()
+    except Exception:
+        unchanged = False
+    if not unchanged:
+        temporary = target_bin.with_name("agents-light.new")
+        try:
+            shutil.copy2(source_bin, temporary)
+            temporary.chmod(0o755)
+            os.replace(temporary, target_bin)
+        except Exception as exc:
+            temporary.unlink(missing_ok=True)
+            print(f"warning: could not update {target_bin}: {exc}", file=sys.stderr)
 
     (install / "sessions").mkdir(exist_ok=True)
 
