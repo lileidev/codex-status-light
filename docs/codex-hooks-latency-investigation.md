@@ -315,24 +315,31 @@ Codex fires `PermissionRequest` for reviewer-resolved approvals too. The hook pa
 yellow, then the command watcher cleared it at execution start — a flash. The panel's
 re-open-on-waiting rule made a hidden panel appear for it as well.
 
-Fix: `_auto_reviewed()` skips the waiting write and watcher when `permission_mode` is
-`never`/`auto_review`, or when the newest `thread_settings_applied` in the session
-transcript has `approvals_reviewer` in `{auto_review, auto, guardian}` or
-`approval_policy = "never"`. The settings are cached for 60 s and the transcript is
-scanned backwards in 1 MiB blocks, so a long turn cannot hide the record. Tests:
-`CodexAutoReviewTests` plus an integration run against a real parent rollout.
+Initial fix (2026-11-12): `_auto_reviewed()` skipped the waiting write and watcher when
+`permission_mode` was `never`/`auto_review`, or when the newest
+`thread_settings_applied` in the session transcript had `approvals_reviewer` in
+`{auto_review, auto, guardian}` or `approval_policy = "never"`. The settings are cached
+for 60 s and the transcript is scanned backwards in 1 MiB blocks, so a long turn cannot
+hide the record.
 
 Update (2026-12-03): Codex 0.173 runs `PermissionRequest` before *either* the guardian
 (auto-review) or the user approval UI, so an `auto_review` setting alone cannot prove
-that no prompt is shown. A long-lived session can also keep a stale
-`thread_settings_applied: auto_review` record after `~/.codex/config.toml` is switched
-back to `approvals_reviewer = "user"`; every real prompt was then suppressed. The hook
-now reads the top-level `approval_policy` / `approvals_reviewer` from the config
-(`CODEX_HOME` aware) as well. A config reviewer of `user` (or any non-auto value) always
-shows yellow, even when the transcript still says `auto_review`; suppression applies
-only when the config agrees with the transcript (or has no reviewer setting). Verified
-with the real `config.toml` (`user`) and the session's stale `auto_review` rollout:
-`auto_reviewed=False`, `emit: state=waiting`, and the approval watcher starts.
+that no prompt is shown. Two bad fixes were ruled out: suppressing every `auto_review`
+request hid real escalations (no yellow for ~20–100 s), and trusting the config's
+`approvals_reviewer = "user"` over a session that is actually in `auto_review` brought
+the flash back on every fast auto-approval (~3.6 s).
+
+Current fix: keep the session's recorded settings authoritative (config is only a
+fallback when the rollout has no settings), and for auto-reviewed requests **delay the
+waiting write** by `_APPROVAL_WAITING_GRACE_SECONDS` (default 5 s, override with
+`CODEX_STATUS_LIGHT_APPROVAL_GRACE_SECONDS`). The watcher observes the command start
+and tool output during the grace period; if either appears, the reviewer resolved the
+request and the light stays blue. If nothing appears, Codex has escalated to the user,
+so the watcher writes `waiting` after the grace period and clears it when the command
+starts. Verified end-to-end with an auto-review transcript: output before the grace
+left the state `running` with `resolved before prompt`; no output produced
+`emit: state=waiting` and `escalated to user`. Tests: `CodexAutoReviewTests` and
+`CodexDelayedApprovalTests`.
 
 ## Reproduction
 

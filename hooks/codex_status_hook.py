@@ -394,6 +394,12 @@ def failed_tool(event: dict) -> bool:
 
 _APPROVAL_WATCH_TIMEOUT_SECONDS = 900
 _APPROVAL_WATCH_POLL_SECONDS = 0.3
+# Auto-review resolves most approvals without showing UI, but it can also
+# escalate a risky request to the user. Wait briefly for the command to start
+# before painting yellow, so a fast auto-approval does not flash the light.
+_APPROVAL_WAITING_GRACE_SECONDS = float(
+    os.environ.get("CODEX_STATUS_LIGHT_APPROVAL_GRACE_SECONDS", "5")
+)
 _TRANSCRIPT_OUTPUT_TYPES = ("custom_tool_call_output", "function_call_output")
 
 
@@ -586,28 +592,25 @@ def _config_thread_settings() -> dict:
 
 
 def _auto_reviewed(event: dict) -> bool:
-    """True when Codex resolves this approval itself instead of asking the user."""
+    """True when Codex may resolve this approval itself instead of asking the user."""
     mode = str(event.get("permission_mode") or "").strip().lower()
     if mode in {"never", "auto_review", "auto-review", "bypass"}:
         return True
     settings = _latest_thread_settings(event.get("transcript_path"))
-    reviewer = str(settings.get("approvals_reviewer") or "").strip().lower()
-    policy = str(settings.get("approval_policy") or "").strip().lower()
-    if policy == "never":
-        return True
-    if reviewer not in _AUTO_APPROVAL_REVIEWERS:
-        return False
-
+    # The session record is the effective mode. Config.toml is a per-key
+    # fallback when the rollout has no recorded thread settings.
     config = _config_thread_settings()
-    config_policy = str(config.get("approval_policy") or "").strip().lower()
-    config_reviewer = str(config.get("approvals_reviewer") or "").strip().lower()
-    if config_policy == "never":
-        return True
-    if config_reviewer and config_reviewer not in _AUTO_APPROVAL_REVIEWERS:
-        # The user switched back to user approvals but the session still has an
-        # older auto_review record. Do not hide a real prompt.
-        return False
-    return True
+    reviewer = str(
+        settings.get("approvals_reviewer")
+        or config.get("approvals_reviewer")
+        or ""
+    ).strip().lower()
+    policy = str(
+        settings.get("approval_policy")
+        or config.get("approval_policy")
+        or ""
+    ).strip().lower()
+    return policy == "never" or reviewer in _AUTO_APPROVAL_REVIEWERS
 
 
 def _command_needles(command: str | None) -> list[str]:
@@ -739,9 +742,18 @@ def _clear_waiting(job: dict) -> None:
     )
 
 
-def _spawn_approval_watcher(session_id: str, event: dict, command: str | None) -> None:
+def _spawn_approval_watcher(
+    session_id: str,
+    event: dict,
+    command: str | None,
+    *,
+    write_waiting: bool = False,
+    grace_seconds: float = 0.0,
+) -> None:
     fingerprint = _state_fingerprint(session_id)
-    if fingerprint is None or fingerprint[0] != "waiting":
+    if fingerprint is None:
+        return
+    if not write_waiting and fingerprint[0] != "waiting":
         return
     needles = _command_needles(command)
     job = {
@@ -753,8 +765,11 @@ def _spawn_approval_watcher(session_id: str, event: dict, command: str | None) -
         "fingerprint": list(fingerprint),
         "codex_pid": os.getppid(),
         "started_at": time.time(),
+        "tool": str(event.get("tool_name") or event.get("tool") or "tool"),
+        "write_waiting": bool(write_waiting),
+        "grace_seconds": max(0.0, float(grace_seconds)),
     }
-    if not needles and not job["transcript_path"]:
+    if not needles and not job["transcript_path"] and not write_waiting:
         _log(f"approval_watch: nothing to observe for session={session_id}")
         return
     safe = re.sub(r"[^A-Za-z0-9_.-]", "-", session_id).strip("-.")[:120] or "session"
@@ -782,12 +797,19 @@ def _spawn_approval_watcher(session_id: str, event: dict, command: str | None) -
         return
     _log(
         f"approval_watch: started session={session_id} "
-        f"needle_count={len(needles)} transcript={bool(job['transcript_path'])}"
+        f"needle_count={len(needles)} transcript={bool(job['transcript_path'])} "
+        f"write_waiting={job['write_waiting']} grace={job['grace_seconds']:.1f}"
     )
 
 
 def _watch_approval(job_path: str) -> int:
-    """Wait for an approved tool to start (or finish) and clear the yellow light."""
+    """Wait for an approved tool to start (or finish), clearing/raising yellow.
+
+    For auto-reviewed approvals the watcher starts with ``write_waiting=True``:
+    if the tool starts before the grace period, the approval was resolved by the
+    reviewer and the light stays blue. If nothing starts, Codex has escalated to
+    the user, so the watcher writes ``waiting`` after the grace period.
+    """
     path = pathlib.Path(job_path)
     try:
         job = json.loads(path.read_text(encoding="utf-8"))
@@ -799,12 +821,15 @@ def _watch_approval(job_path: str) -> int:
 
     session_id = str(job.get("session_id") or "")
     fingerprint = tuple(job.get("fingerprint") or ())
+    write_waiting = bool(job.get("write_waiting"))
+    grace_seconds = max(0.0, float(job.get("grace_seconds") or 0.0))
     needles = job.get("needles") or []
     if not needles and job.get("needle"):
         # Jobs written by earlier versions stored a single needle.
         needles = [job["needle"]]
     transcript = job.get("transcript_path")
     deadline = time.monotonic() + _APPROVAL_WATCH_TIMEOUT_SECONDS
+    grace_deadline = time.monotonic() + grace_seconds
     rows = _ps_rows()
     baseline: set[int] = set()
     for needle in needles:
@@ -815,31 +840,60 @@ def _watch_approval(job_path: str) -> int:
             offset = pathlib.Path(transcript).stat().st_size
         except Exception:
             offset = 0
+    wrote_waiting = not write_waiting
 
     while time.monotonic() < deadline:
         time.sleep(_APPROVAL_WATCH_POLL_SECONDS)
-        if _state_fingerprint(session_id) != fingerprint:
+        current = _state_fingerprint(session_id)
+        if current != fingerprint:
             _log(f"approval_watch: stop session={session_id} (state changed)")
             return 0
         if not _process_alive(job.get("codex_pid")):
             _log(f"approval_watch: stop session={session_id} (codex exited)")
             return 0
+
+        started: set[int] = set()
         if needles:
             rows = _ps_rows()
-            started: set[int] = set()
             for needle in needles:
                 started |= _matching_pids(rows, needle)
             started -= baseline
-            if started:
-                _log(f"approval_watch: command started session={session_id} pids={sorted(started)}")
-                _clear_waiting(job)
-                return 0
+        saw_output = False
         if transcript:
             saw_output, offset = _transcript_output_after(transcript, offset)
-            if saw_output:
-                _log(f"approval_watch: tool output session={session_id}")
+        if started or saw_output:
+            if wrote_waiting:
+                _log(
+                    f"approval_watch: tool started session={session_id} "
+                    f"pids={sorted(started)} output={saw_output}"
+                )
                 _clear_waiting(job)
+            else:
+                _log(f"approval_watch: resolved before prompt session={session_id}")
+            return 0
+
+        if not wrote_waiting and time.monotonic() >= grace_deadline:
+            tool = str(job.get("tool") or "tool")
+            emit(
+                "waiting",
+                f"Approval needed: {tool}",
+                {
+                    "session_id": session_id,
+                    "turn_id": job.get("turn_id"),
+                    "cwd": job.get("cwd"),
+                    "transcript_path": job.get("transcript_path"),
+                },
+                is_streaming=False,
+            )
+            new_fingerprint = _state_fingerprint(session_id)
+            if new_fingerprint is None or new_fingerprint[0] != "waiting":
+                _log(f"approval_watch: waiting write lost session={session_id}")
                 return 0
+            fingerprint = new_fingerprint
+            job["fingerprint"] = list(new_fingerprint)
+            wrote_waiting = True
+            _log(f"approval_watch: escalated to user session={session_id} grace={grace_seconds:.1f}")
+
     _log(f"approval_watch: timeout session={session_id}")
     return 0
 
@@ -892,12 +946,20 @@ def main() -> int:
             f"config_reviewer={_config_thread_settings().get('approvals_reviewer')!r}"
         )
         if auto_reviewed:
-            # No prompt is shown to the user: Codex's reviewer model decides.
-            # Keep the light blue and only clear a stale yellow from an earlier
-            # prompt, so auto-review requests no longer flash the panel.
+            # Auto-review usually decides without a user prompt. It can still
+            # escalate risky requests to the user, so watch for the tool to
+            # start: if it does, stay blue; if nothing starts after the grace
+            # period, show the real prompt.
             _awaiting_input.discard(session_id)
-            if current_state(session_id) == "waiting":
+            if current_state(session_id) != "running":
                 set_state(session_id, "running", "Codex is working", event, is_streaming=False)
+            _spawn_approval_watcher(
+                session_id,
+                event,
+                _tool_command(event),
+                write_waiting=True,
+                grace_seconds=_APPROVAL_WAITING_GRACE_SECONDS,
+            )
         else:
             _awaiting_input.add(session_id)
             set_state(session_id, "waiting", f"Approval needed: {tool}", event)

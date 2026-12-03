@@ -86,11 +86,13 @@ approvals without a shell command such as `write_stdin`, as soon as the tool
 output appears), instead of waiting for the next Codex event.
 
 Approvals that Codex resolves itself — auto-review (`approvals_reviewer =
-"auto_review"`) or `approval_policy = "never"` — never show a prompt. The hook
-checks both the session's recorded thread settings and the current
-`~/.codex/config.toml`; it keeps the light blue only when the config still says
-auto-review. If you switch the config back to `user`, a real prompt always shows
-yellow, even when the session transcript still has an older `auto_review` record.
+"auto_review"`) or `approval_policy = "never"` — usually show no prompt, but
+auto-review can still escalate a risky request to the user. For those requests
+the hook waits up to five seconds for the command or tool output to start. If it
+starts, the reviewer resolved the approval and the light stays blue; if nothing
+starts, the hook treats it as a real prompt and turns yellow. The session's
+recorded settings decide auto-review; `~/.codex/config.toml` is only a fallback
+when the rollout has no settings.
 
 ### OpenCode
 

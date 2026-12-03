@@ -379,15 +379,24 @@ class CodexAutoReviewTests(unittest.TestCase):
                                        "approvals_reviewer": "user"})
         self.assertFalse(module._auto_reviewed({"transcript_path": transcript}))
 
-    def test_user_config_overrides_stale_session_auto_review(self):
+    def test_session_auto_review_wins_over_user_config(self):
         transcript = self._transcript({"approval_policy": "on-request",
                                        "approvals_reviewer": "auto_review"})
         with mock.patch.object(module, "_config_thread_settings",
                                return_value={"approvals_reviewer": "user"}):
-            self.assertFalse(module._auto_reviewed({
+            self.assertTrue(module._auto_reviewed({
                 "transcript_path": transcript,
                 "permission_mode": "default",
             }))
+
+    def test_config_used_when_transcript_has_no_settings(self):
+        missing = str(self.tmp / "missing-rollout")
+        with mock.patch.object(module, "_config_thread_settings",
+                               return_value={"approvals_reviewer": "user"}):
+            self.assertFalse(module._auto_reviewed({"transcript_path": missing}))
+        with mock.patch.object(module, "_config_thread_settings",
+                               return_value={"approvals_reviewer": "auto_review"}):
+            self.assertTrue(module._auto_reviewed({"transcript_path": missing}))
 
     def test_auto_config_keeps_suppression(self):
         transcript = self._transcript({"approval_policy": "on-request",
@@ -415,14 +424,16 @@ class CodexAutoReviewTests(unittest.TestCase):
             self.assertEqual(self._config_thread_settings_original(),
                              {"approvals_reviewer": "user"})
 
-    def test_main_auto_review_does_not_wait_or_spawn(self):
+    def test_main_auto_review_delays_waiting(self):
         event = {"hook_event_name": "PermissionRequest", "session_id": "sess-auto",
                  "tool_name": "Bash", "permission_mode": "never",
                  "tool_input": {"command": "git status"}}
         rc, set_state, spawn = self._run(event)
         self.assertEqual(rc, 0)
         set_state.assert_not_called()
-        spawn.assert_not_called()
+        spawn.assert_called_once()
+        self.assertTrue(spawn.call_args.kwargs["write_waiting"])
+        self.assertGreater(spawn.call_args.kwargs["grace_seconds"], 0)
         self.assertNotIn("sess-auto", module._awaiting_input)
 
     def test_main_auto_review_clears_a_stale_waiting_state(self):
@@ -433,7 +444,8 @@ class CodexAutoReviewTests(unittest.TestCase):
         self.assertEqual(rc, 0)
         set_state.assert_called_once()
         self.assertEqual(set_state.call_args.args[1], "running")
-        spawn.assert_not_called()
+        spawn.assert_called_once()
+        self.assertTrue(spawn.call_args.kwargs["write_waiting"])
 
     def test_main_user_review_still_waits_and_spawns(self):
         event = {"hook_event_name": "PermissionRequest", "session_id": "sess-user",
@@ -444,3 +456,94 @@ class CodexAutoReviewTests(unittest.TestCase):
         set_state.assert_called_once()
         self.assertEqual(set_state.call_args.args[1], "waiting")
         spawn.assert_called_once()
+        self.assertFalse(spawn.call_args.kwargs.get("write_waiting", False))
+
+
+class CodexDelayedApprovalTests(unittest.TestCase):
+    """The auto-review watcher delays yellow until a prompt is real."""
+
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self._tmp.cleanup)
+        self.tmp = pathlib.Path(self._tmp.name)
+        root_patch = mock.patch.object(module, "install_root", return_value=self.tmp)
+        root_patch.start()
+        self.addCleanup(root_patch.stop)
+        for name, value in (
+            ("_APPROVAL_WATCH_TIMEOUT_SECONDS", 0.6),
+            ("_APPROVAL_WATCH_POLL_SECONDS", 0.05),
+        ):
+            patcher = mock.patch.object(module, name, value)
+            patcher.start()
+            self.addCleanup(patcher.stop)
+
+    def _job(self, **overrides):
+        job = {
+            "session_id": "sess-watch",
+            "turn_id": "turn-1",
+            "cwd": "/tmp",
+            "transcript_path": None,
+            "needles": [],
+            "fingerprint": ["running", "Codex is working", "t0"],
+            "codex_pid": 1,
+            "tool": "Bash",
+            "write_waiting": True,
+            "grace_seconds": 0.2,
+        }
+        job.update(overrides)
+        path = self.tmp / "job.json"
+        path.write_text(json.dumps(job), encoding="utf-8")
+        return str(path)
+
+    def test_delayed_waiting_after_grace(self):
+        state = {"fp": ("running", "Codex is working", "t0")}
+        emitted = []
+
+        def fake_emit(name, message, event, is_streaming=False):
+            emitted.append((name, message))
+            if name == "waiting":
+                state["fp"] = ("waiting", message, "t1")
+            elif name == "running":
+                state["fp"] = ("running", message, "t2")
+
+        with mock.patch.object(module, "_state_fingerprint", side_effect=lambda _sid: state["fp"]), \
+             mock.patch.object(module, "_process_alive", return_value=True), \
+             mock.patch.object(module, "_ps_rows", return_value=[]), \
+             mock.patch.object(module, "emit", side_effect=fake_emit):
+            module._watch_approval(self._job())
+
+        self.assertEqual(state["fp"][0], "waiting")
+        self.assertEqual(emitted, [("waiting", "Approval needed: Bash")])
+
+    def test_command_start_before_grace_stays_blue(self):
+        state = {"fp": ("running", "Codex is working", "t0")}
+        with mock.patch.object(module, "_state_fingerprint", side_effect=lambda _sid: state["fp"]), \
+             mock.patch.object(module, "_process_alive", return_value=True), \
+             mock.patch.object(module, "_ps_rows", return_value=[]), \
+             mock.patch.object(module, "_matching_pids", side_effect=[set(), {123}]), \
+             mock.patch.object(module, "emit") as emit:
+            module._watch_approval(self._job(needles=["sleep 10"], grace_seconds=0.5))
+
+        emit.assert_not_called()
+
+    def test_clears_waiting_when_command_starts(self):
+        state = {"fp": ("waiting", "Approval needed: Bash", "t0")}
+        emitted = []
+
+        def fake_emit(name, message, event, is_streaming=False):
+            emitted.append((name, message))
+            state["fp"] = (name, message, "t1")
+
+        with mock.patch.object(module, "_state_fingerprint", side_effect=lambda _sid: state["fp"]), \
+             mock.patch.object(module, "_process_alive", return_value=True), \
+             mock.patch.object(module, "_ps_rows", return_value=[]), \
+             mock.patch.object(module, "_matching_pids", side_effect=[set(), {123}]), \
+             mock.patch.object(module, "emit", side_effect=fake_emit):
+            module._watch_approval(self._job(
+                needles=["sleep 10"],
+                write_waiting=False,
+                grace_seconds=0,
+                fingerprint=["waiting", "Approval needed: Bash", "t0"],
+            ))
+
+        self.assertEqual(emitted, [("running", "Codex is working")])
