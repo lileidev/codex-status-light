@@ -324,6 +324,10 @@ class CodexAutoReviewTests(unittest.TestCase):
         root_patch = mock.patch.object(module, "install_root", return_value=self.tmp)
         root_patch.start()
         self.addCleanup(root_patch.stop)
+        self._config_thread_settings_original = module._config_thread_settings
+        config_patch = mock.patch.object(module, "_config_thread_settings", return_value={})
+        config_patch.start()
+        self.addCleanup(config_patch.stop)
 
     def _transcript(self, settings):
         path = self.tmp / "rollout.jsonl"
@@ -374,6 +378,42 @@ class CodexAutoReviewTests(unittest.TestCase):
         transcript = self._transcript({"approval_policy": "on-request",
                                        "approvals_reviewer": "user"})
         self.assertFalse(module._auto_reviewed({"transcript_path": transcript}))
+
+    def test_user_config_overrides_stale_session_auto_review(self):
+        transcript = self._transcript({"approval_policy": "on-request",
+                                       "approvals_reviewer": "auto_review"})
+        with mock.patch.object(module, "_config_thread_settings",
+                               return_value={"approvals_reviewer": "user"}):
+            self.assertFalse(module._auto_reviewed({
+                "transcript_path": transcript,
+                "permission_mode": "default",
+            }))
+
+    def test_auto_config_keeps_suppression(self):
+        transcript = self._transcript({"approval_policy": "on-request",
+                                       "approvals_reviewer": "auto_review"})
+        with mock.patch.object(module, "_config_thread_settings",
+                               return_value={"approvals_reviewer": "auto_review"}):
+            self.assertTrue(module._auto_reviewed({"transcript_path": transcript}))
+
+    def test_config_never_policy_suppresses(self):
+        transcript = self._transcript({"approval_policy": "on-request",
+                                       "approvals_reviewer": "auto_review"})
+        with mock.patch.object(module, "_config_thread_settings",
+                               return_value={"approval_policy": "never"}):
+            self.assertTrue(module._auto_reviewed({"transcript_path": transcript}))
+
+    def test_config_thread_settings_reads_global_keys_only(self):
+        config = self.tmp / "config.toml"
+        config.write_text(
+            'approvals_reviewer = "user"\n'
+            '[projects."/x"]\n'
+            'approval_policy = "never"\n',
+            encoding="utf-8",
+        )
+        with mock.patch.object(module, "_codex_config_path", return_value=config):
+            self.assertEqual(self._config_thread_settings_original(),
+                             {"approvals_reviewer": "user"})
 
     def test_main_auto_review_does_not_wait_or_spawn(self):
         event = {"hook_event_name": "PermissionRequest", "session_id": "sess-auto",

@@ -87,8 +87,10 @@ output appears), instead of waiting for the next Codex event.
 
 Approvals that Codex resolves itself — auto-review (`approvals_reviewer =
 "auto_review"`) or `approval_policy = "never"` — never show a prompt. The hook
-reads the session's recorded thread settings and keeps the light blue for those
-instead of flashing yellow.
+checks both the session's recorded thread settings and the current
+`~/.codex/config.toml`; it keeps the light blue only when the config still says
+auto-review. If you switch the config back to `user`, a real prompt always shows
+yellow, even when the session transcript still has an older `auto_review` record.
 
 ### OpenCode
 

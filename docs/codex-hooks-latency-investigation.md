@@ -320,7 +320,19 @@ Fix: `_auto_reviewed()` skips the waiting write and watcher when `permission_mod
 transcript has `approvals_reviewer` in `{auto_review, auto, guardian}` or
 `approval_policy = "never"`. The settings are cached for 60 s and the transcript is
 scanned backwards in 1 MiB blocks, so a long turn cannot hide the record. Tests:
-`CodexAutoReviewTests` (8 cases) plus an integration run against a real parent rollout.
+`CodexAutoReviewTests` plus an integration run against a real parent rollout.
+
+Update (2026-12-03): Codex 0.173 runs `PermissionRequest` before *either* the guardian
+(auto-review) or the user approval UI, so an `auto_review` setting alone cannot prove
+that no prompt is shown. A long-lived session can also keep a stale
+`thread_settings_applied: auto_review` record after `~/.codex/config.toml` is switched
+back to `approvals_reviewer = "user"`; every real prompt was then suppressed. The hook
+now reads the top-level `approval_policy` / `approvals_reviewer` from the config
+(`CODEX_HOME` aware) as well. A config reviewer of `user` (or any non-auto value) always
+shows yellow, even when the transcript still says `auto_review`; suppression applies
+only when the config agrees with the transcript (or has no reviewer setting). Verified
+with the real `config.toml` (`user`) and the session's stale `auto_review` rollout:
+`auto_reviewed=False`, `emit: state=waiting`, and the approval watcher starts.
 
 ## Reproduction
 

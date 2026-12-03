@@ -543,6 +543,48 @@ def _latest_thread_settings(transcript_path: str | None) -> dict:
     return settings
 
 
+def _codex_config_path() -> pathlib.Path:
+    return pathlib.Path(
+        os.environ.get("CODEX_HOME")
+        or str(pathlib.Path.home() / ".codex")
+    ) / "config.toml"
+
+
+def _config_thread_settings() -> dict:
+    """Read top-level approval settings from Codex's config.toml.
+
+    The rollout's ``thread_settings_applied`` records can be stale: a session
+    may still carry an old ``auto_review`` entry after the user switched back to
+    user approvals in the config. The config is the current global choice, so it
+    wins over a stale transcript record.
+    """
+    try:
+        text = _codex_config_path().read_text(encoding="utf-8")
+    except Exception:
+        return {}
+
+    values: dict[str, str] = {}
+    section = ""
+    for raw in text.splitlines():
+        line = raw.strip()
+        if not line or line.startswith("#"):
+            continue
+        if line.startswith("[") and line.endswith("]"):
+            section = line[1:-1].strip()
+            continue
+        if section or "=" not in line:
+            continue
+        key, value = line.split("=", 1)
+        key = key.strip()
+        if key not in {"approval_policy", "approvals_reviewer"}:
+            continue
+        value = value.split("#", 1)[0].strip()
+        if len(value) >= 2 and value[0] == value[-1] and value[0] in "\"'":
+            value = value[1:-1]
+        values[key] = value
+    return values
+
+
 def _auto_reviewed(event: dict) -> bool:
     """True when Codex resolves this approval itself instead of asking the user."""
     mode = str(event.get("permission_mode") or "").strip().lower()
@@ -551,7 +593,21 @@ def _auto_reviewed(event: dict) -> bool:
     settings = _latest_thread_settings(event.get("transcript_path"))
     reviewer = str(settings.get("approvals_reviewer") or "").strip().lower()
     policy = str(settings.get("approval_policy") or "").strip().lower()
-    return policy == "never" or reviewer in _AUTO_APPROVAL_REVIEWERS
+    if policy == "never":
+        return True
+    if reviewer not in _AUTO_APPROVAL_REVIEWERS:
+        return False
+
+    config = _config_thread_settings()
+    config_policy = str(config.get("approval_policy") or "").strip().lower()
+    config_reviewer = str(config.get("approvals_reviewer") or "").strip().lower()
+    if config_policy == "never":
+        return True
+    if config_reviewer and config_reviewer not in _AUTO_APPROVAL_REVIEWERS:
+        # The user switched back to user approvals but the session still has an
+        # older auto_review record. Do not hide a real prompt.
+        return False
+    return True
 
 
 def _command_needles(command: str | None) -> list[str]:
@@ -832,7 +888,8 @@ def main() -> int:
         auto_reviewed = _auto_reviewed(event)
         _log(
             f"PermissionRequest: tool={tool} "
-            f"mode={event.get('permission_mode')} auto_reviewed={auto_reviewed}"
+            f"mode={event.get('permission_mode')} auto_reviewed={auto_reviewed} "
+            f"config_reviewer={_config_thread_settings().get('approvals_reviewer')!r}"
         )
         if auto_reviewed:
             # No prompt is shown to the user: Codex's reviewer model decides.
